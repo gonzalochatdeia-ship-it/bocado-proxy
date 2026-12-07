@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: bocado-proxy
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server/proxy.mjs
+    healthCheckPath: /
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: APP_TOKEN
+        sync: false

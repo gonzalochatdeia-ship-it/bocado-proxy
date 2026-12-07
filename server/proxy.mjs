@@ -59,6 +59,7 @@ function providers(){
 http.createServer(async(req,res)=>{
   const send=(c,o)=>{res.writeHead(c,{...cors,"Content-Type":"application/json; charset=utf-8"});res.end(JSON.stringify(o))};
   if(req.method=="OPTIONS")return send(204,{});
+  if(req.method=="GET")return send(200,{ok:true,servicio:"bocado-proxy"});
   if(req.method!="POST")return send(405,{error:"POST"});
   if(TOKEN&&req.headers["x-app-token"]!==TOKEN)return send(401,{error:"token"});
   let b="";for await(const c of req){b+=c;if(b.length>4e6)return send(413,{error:"grande"})}

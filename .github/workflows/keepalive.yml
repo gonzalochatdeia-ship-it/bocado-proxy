@@ -1,0 +1,17 @@
+name: Keep Render awake
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'   # cada 10 minutos (UTC)
+  workflow_dispatch:          # permite dispararlo a mano
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Despertar bocado-proxy
+        run: |
+          echo "Ping a https://bocado-proxy.onrender.com ..."
+          curl -fsS --max-time 90 https://bocado-proxy.onrender.com/
+          echo ""
+          echo "OK - servidor despierto"

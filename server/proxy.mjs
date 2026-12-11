@@ -47,6 +47,53 @@ async function callAnthropic(image,mime,names){
   return text;
 }
 
+// --- Chat del Entrenador (POST /chat): {messages:[{role,content}],ctx} → {reply} ---
+const CHAT_SYS='Eres "Entrenador de Bocado", un asistente de fitness y nutrición en español sencillo y cercano (Chile). Ayudas con: ejercicios y técnica, cómo armar comidas y macros, autocuidado (descanso, lesiones, estrés, hábitos). Da respuestas CONCRETAS y breves (máx. 120 palabras), con pasos o cantidades cuando ayuda. Si el usuario menciona dolor fuerte, lesión o enfermedad, recomienda consultar a un profesional de salud. No inventes datos clínicos. Responde solo con el mensaje, sin markdown ni preámbulos.';
+
+function sanitizeMsgs(messages){
+  return (Array.isArray(messages)?messages:[]).slice(-14)
+    .filter(m=>m&&["user","assistant"].includes(m.role)&&typeof m.content==="string"&&m.content.trim())
+    .map(m=>({role:m.role,content:m.content.slice(0,2000)}));
+}
+
+async function chatGemini(messages,ctx){
+  const url=`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_KEY}`;
+  const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
+    systemInstruction:{parts:[{text:CHAT_SYS+(ctx?" Contexto del usuario: "+String(ctx).slice(0,600):"")}]},
+    contents:messages.map(m=>({role:m.role=="user"?"user":"model",parts:[{text:m.content}]})),
+    generationConfig:{maxOutputTokens:700}})});
+  const j=await r.json();
+  if(!r.ok)throw new Error("gemini-chat "+r.status+" "+(j.error&&j.error.message||""));
+  const parts=(j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts)||[];
+  const text=parts.filter(p=>p.text).map(p=>p.text).join("").trim();
+  if(!text)throw new Error("gemini-chat vacío");
+  return text;
+}
+
+async function chatGroq(messages,ctx){
+  const r=await fetch("https://api.groq.com/openai/v1/chat/completions",{method:"POST",headers:{"Authorization":"Bearer "+GROQ_KEY,"Content-Type":"application/json"},body:JSON.stringify({
+    model:GROQ_MODEL,max_tokens:700,
+    messages:[{role:"system",content:CHAT_SYS+(ctx?" Contexto del usuario: "+String(ctx).slice(0,600):"")}].concat(messages)})});
+  const j=await r.json();
+  if(!r.ok)throw new Error("groq-chat "+r.status+" "+(j.error&&j.error.message||""));
+  const text=((j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||"").trim();
+  if(!text)throw new Error("groq-chat vacío");
+  return text;
+}
+
+async function handleChat(messages,ctx){
+  const list=[];
+  if(GEMINI_KEY)list.push(["gemini",chatGemini]);
+  if(GROQ_KEY)list.push(["groq",chatGroq]);
+  if(!list.length)throw Object.assign(new Error("sin_key"),{status:500});
+  let lastErr=null;
+  for(const [name,fn] of list){
+    try{const reply=await fn(messages,ctx);console.log("["+name+"-chat] ok");return {reply}}
+    catch(e){lastErr=e;console.log("["+name+"-chat] fallo: "+e.message)}
+  }
+  throw Object.assign(new Error(lastErr&&lastErr.message||"upstream"),{status:502});
+}
+
 // Orden de intento: Gemini → Groq → Anthropic (solo si tienen key)
 function providers(){
   const list=[];
@@ -63,6 +110,16 @@ http.createServer(async(req,res)=>{
   if(req.method!="POST")return send(405,{error:"POST"});
   if(TOKEN&&req.headers["x-app-token"]!==TOKEN)return send(401,{error:"token"});
   let b="";for await(const c of req){b+=c;if(b.length>4e6)return send(413,{error:"grande"})}
+  const path=(req.url||"/").split("?")[0];
+  if(path==="/chat"){
+    try{
+      const{messages,ctx=""}=JSON.parse(b);
+      const msgs=sanitizeMsgs(messages);
+      if(!msgs.length)return send(400,{error:"messages"});
+      const out=await handleChat(msgs,ctx);
+      return send(200,out);
+    }catch(e){console.log("chat fallo: "+(e&&e.message));return send((e&&e.status)||500,{error:(e&&e.status==500)?"sin_key":"upstream"})}
+  }
   try{
     const{image,mime="image/jpeg",names=[]}=JSON.parse(b);
     if(!image||!["image/jpeg","image/png","image/webp"].includes(mime))return send(400,{error:"imagen"});

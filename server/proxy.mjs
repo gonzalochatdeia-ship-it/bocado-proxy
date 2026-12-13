@@ -51,17 +51,17 @@ async function callAnthropic(image,mime,names){
 const CHAT_SYS='Eres "Entrenador de Bocado", un asistente de fitness y nutrición en español sencillo y cercano (Chile). Ayudas con: ejercicios y técnica, cómo armar comidas y macros, autocuidado (descanso, lesiones, estrés, hábitos). Da respuestas CONCRETAS y breves (máx. 120 palabras), con pasos o cantidades cuando ayuda. Si el usuario menciona dolor fuerte, lesión o enfermedad, recomienda consultar a un profesional de salud. No inventes datos clínicos. Responde solo con el mensaje, sin markdown ni preámbulos.';
 
 function sanitizeMsgs(messages){
-  return (Array.isArray(messages)?messages:[]).slice(-14)
+  return (Array.isArray(messages)?messages:[]).slice(-10)
     .filter(m=>m&&["user","assistant"].includes(m.role)&&typeof m.content==="string"&&m.content.trim())
-    .map(m=>({role:m.role,content:m.content.slice(0,2000)}));
+    .map(m=>({role:m.role,content:m.content.slice(0,1200)}));
 }
 
-async function chatGemini(messages,ctx){
+async function chatGemini(messages,ctx,signal){
   const url=`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_KEY}`;
-  const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
+  const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},signal,body:JSON.stringify({
     systemInstruction:{parts:[{text:CHAT_SYS+(ctx?" Contexto del usuario: "+String(ctx).slice(0,600):"")}]},
     contents:messages.map(m=>({role:m.role=="user"?"user":"model",parts:[{text:m.content}]})),
-    generationConfig:{maxOutputTokens:700}})});
+    generationConfig:{maxOutputTokens:400}})});
   const j=await r.json();
   if(!r.ok)throw new Error("gemini-chat "+r.status+" "+(j.error&&j.error.message||""));
   const parts=(j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts)||[];
@@ -70,9 +70,9 @@ async function chatGemini(messages,ctx){
   return text;
 }
 
-async function chatGroq(messages,ctx){
-  const r=await fetch("https://api.groq.com/openai/v1/chat/completions",{method:"POST",headers:{"Authorization":"Bearer "+GROQ_KEY,"Content-Type":"application/json"},body:JSON.stringify({
-    model:GROQ_MODEL,max_tokens:700,
+async function chatGroq(messages,ctx,signal){
+  const r=await fetch("https://api.groq.com/openai/v1/chat/completions",{method:"POST",headers:{"Authorization":"Bearer "+GROQ_KEY,"Content-Type":"application/json"},signal,body:JSON.stringify({
+    model:GROQ_MODEL,max_tokens:400,
     messages:[{role:"system",content:CHAT_SYS+(ctx?" Contexto del usuario: "+String(ctx).slice(0,600):"")}].concat(messages)})});
   const j=await r.json();
   if(!r.ok)throw new Error("groq-chat "+r.status+" "+(j.error&&j.error.message||""));
@@ -81,17 +81,34 @@ async function chatGroq(messages,ctx){
   return text;
 }
 
+// Carrera: lanza Gemini y Groq AL MISMO TIEMPO y responde el primero que
+// termine (antes era secuencial: si Gemini tardaba, esperaba a que fallara
+// o terminara antes de probar con Groq). Cada proveedor tiene tope de 15 s
+// y al llegar el ganador se corta al que sigue para no gastar cuota.
+const TOPE_CHAT=15000;
 async function handleChat(messages,ctx){
   const list=[];
   if(GEMINI_KEY)list.push(["gemini",chatGemini]);
   if(GROQ_KEY)list.push(["groq",chatGroq]);
   if(!list.length)throw Object.assign(new Error("sin_key"),{status:500});
-  let lastErr=null;
-  for(const [name,fn] of list){
-    try{const reply=await fn(messages,ctx);console.log("["+name+"-chat] ok");return {reply}}
-    catch(e){lastErr=e;console.log("["+name+"-chat] fallo: "+e.message)}
-  }
-  throw Object.assign(new Error(lastErr&&lastErr.message||"upstream"),{status:502});
+  const acs=list.map(()=>new AbortController());
+  const timers=acs.map(ac=>setTimeout(()=>ac.abort(),TOPE_CHAT));
+  const limpiar=()=>timers.forEach(clearTimeout);
+  return await new Promise((resolve,reject)=>{
+    let vivos=list.length,fin=false,lastErr=null;
+    list.forEach(([name,fn],i)=>{
+      const ok=reply=>{
+        if(fin)return;fin=true;limpiar();
+        acs.forEach((ac,j)=>{if(j!==i)try{ac.abort()}catch(e){}});
+        console.log("["+name+"-chat] ok");resolve({reply});
+      };
+      const mal=e=>{
+        if(fin)return;lastErr=e;console.log("["+name+"-chat] fallo: "+(e&&e.message));
+        if(--vivos===0){fin=true;limpiar();reject(Object.assign(new Error(lastErr&&lastErr.message||"upstream"),{status:502}))}
+      };
+      try{fn(messages,ctx,acs[i].signal).then(ok,mal)}catch(e){mal(e)}
+    });
+  });
 }
 
 // Orden de intento: Gemini → Groq → Anthropic (solo si tienen key)

@@ -12,13 +12,18 @@ const ANTHROPIC_MODEL=process.env.MODEL||"claude-sonnet-5-5";
 
 const PROMPT='Eres nutricionista. Analiza la foto de comida y estima los alimentos visibles con su porción en gramos. Responde SOLO con JSON: {"ok":true,"items":[{"n":"nombre en español","g":gramos,"k":kcal,"p":proteína_g,"c":carbohidratos_g,"f":grasas_g}],"nota":"aclaración breve"}. k, p, c y f son de la porción completa en g, no por 100 g. Si no hay comida: {"ok":false,"items":[]}. Usa nombres de platos chilenos cuando corresponda. Máximo 8 items.';
 
+// Valoración de físico: pose ESTANDARIZADA (de frente, de la cadera a la
+// cabeza) para que las fotos de progreso sean comparables entre sí.
+const FISICO_PROMPT='Eres entrenador personal. Valora el físico de la persona de la ÚLTIMA imagen, una foto DE FRENTE con pose estándar: encuadre desde la CADERA hasta la CABEZA, brazos relajados a los lados, sin ropa ajustada si es posible. Evalúa de forma realista y respetuosa: definición muscular, proporciones, postura y simetría. Sé constructivo y concreto. Prohibido: juicios de valor sobre la persona, datos clínicos ni adivinar peso, edad o condiciones de salud. Responde SOLO con JSON: {"ok":true,"score":0-100,"titulo":"etiqueta corta del estado (ej: Buena forma)","fortalezas":["máx 3 breves"],"mejora":["máx 3 breves"],"comentario":"2-3 frases en español sencillo de Chile"}. Escala del score: 85+ muy definido; 70-84 muy buena forma; 55-69 buena forma; 40-54 con margen de mejora; 0-39 etapa inicial. Si la imagen NO muestra una persona de frente desde la cadera hasta la cabeza: {"ok":false,"motivo":"explicación breve de qué corregir en la foto"}.';
+
 const cors={"Access-Control-Allow-Origin":ORIGIN,"Access-Control-Allow-Headers":"content-type,x-app-token","Access-Control-Allow-Methods":"POST,OPTIONS"};
 
 // --- Proveedores ---
-async function callGemini(image,mime,names){
-  const prompt=PROMPT+(Array.isArray(names)&&names.length?" Si el alimento está en esta lista, usa exactamente ese nombre: "+names.slice(0,500).map(n=>String(n).slice(0,40)).join(", "):"");
+// imgs: array de imágenes en base64 (la última es la foto ACTUAL).
+async function callGemini(imgs,mime,names,prompt){
+  const P=(prompt||PROMPT)+(Array.isArray(names)&&names.length?" Si el alimento está en esta lista, usa exactamente ese nombre: "+names.slice(0,500).map(n=>String(n).slice(0,40)).join(", "):"");
   const url=`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_KEY}`;
-  const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contents:[{parts:[{text:prompt},{inline_data:{mime_type:mime,data:image}}]}],generationConfig:{maxOutputTokens:1024}})});
+  const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contents:[{parts:[{text:P},...imgs.map(d=>({inline_data:{mime_type:mime,data:d}}))]}],generationConfig:{maxOutputTokens:1024}})});
   const j=await r.json();
   if(!r.ok)throw new Error("gemini "+r.status+" "+(j.error&&j.error.message||""));
   const parts=(j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts)||[];
@@ -27,9 +32,9 @@ async function callGemini(image,mime,names){
   return text;
 }
 
-async function callGroq(image,mime,names){
-  const prompt=PROMPT+(Array.isArray(names)&&names.length?" Si el alimento está en esta lista, usa exactamente ese nombre: "+names.slice(0,500).map(n=>String(n).slice(0,40)).join(", "):"");
-  const r=await fetch("https://api.groq.com/openai/v1/chat/completions",{method:"POST",headers:{"Authorization":"Bearer "+GROQ_KEY,"Content-Type":"application/json"},body:JSON.stringify({model:GROQ_MODEL,max_tokens:1024,messages:[{role:"user",content:[{type:"text",text:prompt},{type:"image_url",image_url:{url:"data:"+mime+";base64,"+image}}]}]})});
+async function callGroq(imgs,mime,names,prompt){
+  const P=(prompt||PROMPT)+(Array.isArray(names)&&names.length?" Si el alimento está en esta lista, usa exactamente ese nombre: "+names.slice(0,500).map(n=>String(n).slice(0,40)).join(", "):"");
+  const r=await fetch("https://api.groq.com/openai/v1/chat/completions",{method:"POST",headers:{"Authorization":"Bearer "+GROQ_KEY,"Content-Type":"application/json"},body:JSON.stringify({model:GROQ_MODEL,max_tokens:900,messages:[{role:"user",content:[{type:"text",text:P},...imgs.map(d=>({type:"image_url",image_url:{url:"data:"+mime+";base64,"+d}}))]}]})});
   const j=await r.json();
   if(!r.ok)throw new Error("groq "+r.status+" "+(j.error&&j.error.message||""));
   const text=((j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||"").trim();
@@ -37,9 +42,9 @@ async function callGroq(image,mime,names){
   return text;
 }
 
-async function callAnthropic(image,mime,names){
-  const prompt=PROMPT+(Array.isArray(names)&&names.length?" Si el alimento está en esta lista, usa exactamente ese nombre: "+names.slice(0,500).map(n=>String(n).slice(0,40)).join(", "):"");
-  const r=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"x-api-key":ANTHROPIC_KEY,"anthropic-version":"2023-06-01","content-type":"application/json"},body:JSON.stringify({model:ANTHROPIC_MODEL,max_tokens:1000,messages:[{role:"user",content:[{type:"image",source:{type:"base64",media_type:mime,data:image}},{type:"text",text:prompt}]}]})});
+async function callAnthropic(imgs,mime,names,prompt){
+  const P=(prompt||PROMPT)+(Array.isArray(names)&&names.length?" Si el alimento está en esta lista, usa exactamente ese nombre: "+names.slice(0,500).map(n=>String(n).slice(0,40)).join(", "):"");
+  const r=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"x-api-key":ANTHROPIC_KEY,"anthropic-version":"2023-06-01","content-type":"application/json"},body:JSON.stringify({model:ANTHROPIC_MODEL,max_tokens:1000,messages:[{role:"user",content:[...imgs.map(d=>({type:"image",source:{type:"base64",media_type:mime,data:d}})),{type:"text",text:P}]}]})});
   const j=await r.json();
   if(!r.ok)throw new Error("anthropic "+r.status+" "+(j.error&&j.error.message||""));
   const text=(j.content||[]).filter(x=>x.type==="text").map(x=>x.text).join("").trim();
@@ -120,6 +125,22 @@ function providers(){
   return list;
 }
 
+// Ejecuta los proveedores en orden hasta que uno responda y extrae el JSON
+// de la respuesta en crudo (compartido por / y /fisico).
+async function runProviders(imgs,mime,names,prompt){
+  const list=providers();
+  if(!list.length)throw Object.assign(new Error("sin_key"),{status:500});
+  let lastErr=null,raw=null;
+  for(const [name,fn] of list){
+    try{raw=await fn(imgs,mime,names,prompt);console.log("["+name+"] ok");break}
+    catch(e){lastErr=e;console.log("["+name+"] fallo: "+e.message)}
+  }
+  if(raw===null){console.log("todos fallaron: "+(lastErr&&lastErr.message));throw Object.assign(new Error("upstream"),{status:502})}
+  const clean=raw.replace(/```json|```/g,"").trim();
+  const start=clean.indexOf("{"),end=clean.lastIndexOf("}");
+  return JSON.parse(start>=0&&end>start?clean.slice(start,end+1):clean);
+}
+
 http.createServer(async(req,res)=>{
   const send=(c,o)=>{res.writeHead(c,{...cors,"Content-Type":"application/json; charset=utf-8"});res.end(JSON.stringify(o))};
   if(req.method=="OPTIONS")return send(204,{});
@@ -137,20 +158,21 @@ http.createServer(async(req,res)=>{
       return send(200,out);
     }catch(e){console.log("chat fallo: "+(e&&e.message));return send((e&&e.status)||500,{error:(e&&e.status==500)?"sin_key":"upstream"})}
   }
+  if(path==="/fisico"){
+    try{
+      const{image,prev="",mime="image/jpeg",prevDate=""}=JSON.parse(b);
+      if(!image||!["image/jpeg","image/png","image/webp"].includes(mime))return send(400,{error:"imagen"});
+      // La PRIMERA imagen es la anterior (si existe) y la ÚLTIMA la actual.
+      const imgs=prev?[prev,image]:[image];
+      const prompt=FISICO_PROMPT+(prev?" IMPORTANTE: la PRIMERA imagen es tu foto ANTERIOR ("+(prevDate||"fecha anterior")+") y la ÚLTIMA es la ACTUAL. Compara ambas y menciona el avance o retroceso en 'comentario'; el score que devuelvas es SIEMPRE el de la foto ACTUAL.":" Es tu PRIMERA valoración: puntúa solo la foto actual.");
+      const out=await runProviders(imgs,mime,[],prompt);
+      return send(200,out);
+    }catch(e){console.log("fisico fallo: "+(e&&e.message));const st=(e&&e.status)||500;return send(st,{error:st==502?"upstream":(e&&e.message=="sin_key")?"sin_key":"fallo"})}
+  }
   try{
     const{image,mime="image/jpeg",names=[]}=JSON.parse(b);
     if(!image||!["image/jpeg","image/png","image/webp"].includes(mime))return send(400,{error:"imagen"});
-    const list=providers();
-    if(!list.length)return send(500,{error:"sin_key"});
-    let lastErr=null,raw=null;
-    for(const [name,fn] of list){
-      try{raw=await fn(image,mime,names);console.log("["+name+"] ok");break}
-      catch(e){lastErr=e;console.log("["+name+"] fallo: "+e.message)}
-    }
-    if(raw===null){console.log("todos fallaron: "+(lastErr&&lastErr.message));return send(502,{error:"upstream"})}
-    const clean=raw.replace(/```json|```/g,"").trim();
-    const start=clean.indexOf("{"),end=clean.lastIndexOf("}");
-    const parsed=JSON.parse(start>=0&&end>start?clean.slice(start,end+1):clean);
+    const parsed=await runProviders([image],mime,names,null);
     send(200,parsed);
-  }catch(e){console.log("fallo: "+e.message);send(500,{error:"fallo"})}
-}).listen(PORT,()=>console.log("Servidor de análisis en el puerto "+PORT));
+  }catch(e){console.log("fallo: "+e.message);const st=(e&&e.status)||500;send(st,{error:st==502?"upstream":(e&&e.message=="sin_key")?"sin_key":"fallo"})}
+}).listen(PORT,()=>{console.log("Servidor de análisis en el puerto "+PORT);console.log("Proveedores: "+(providers().map(p=>p[0]).join(", ")||"ninguno (falta key)"))});
